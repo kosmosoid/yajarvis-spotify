@@ -9,6 +9,7 @@
 //! Loopback, а не FIFO: у loopback свой таймер, Soloist пишет в реальном темпе и никогда не ждёт
 //! плагин. С FIFO главный поток Soloist минутами стоял в `write` и не отвечал на команды.
 
+use crate::pair::{Pair, Sides};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use jarvis_plugin_sdk::{Value, json};
 use std::future::Future;
@@ -58,6 +59,11 @@ pub fn capture_command() -> Vec<String> {
     // Порции по 40 мс вместо 125: приглушение и пауза слышны раньше.
     v.extend(["-F", "40000", "-B", "400000"].map(String::from));
     v
+}
+
+/// Управление BlueALSA. Тесты подменяют его через окружение.
+pub(crate) fn bluealsa_command() -> Vec<String> {
+    vec![std::env::var("JARVIS_SPOTIFY_BLUEALSA").unwrap_or_else(|_| tool("bluealsactl"))]
 }
 
 /// Так начинается файл, который положил плагин: такой он потом и убирает сам, а настроенный руками не трогает.
@@ -159,9 +165,9 @@ pub fn available(soloist_dir: &Path) -> bool {
 }
 
 /// Громкость, которую задаёт ядро через `volume`, когда последний раз был слышен звук, говорит ли Алиса и подключён
-/// ли сейчас к общему микшеру наш `aplay`.
+/// ли сейчас к общему микшеру наш `aplay`. Последнее — играть ли и на Bluetooth-колонке, с какой поправкой и что на какой.
 #[derive(Clone)]
-pub struct Volume(Arc<AtomicU32>, Arc<Mutex<Option<Instant>>>, Arc<AtomicU32>, Arc<AtomicBool>);
+pub struct Volume(Arc<AtomicU32>, Arc<Mutex<Option<Instant>>>, Arc<AtomicU32>, Arc<AtomicBool>, Arc<Mutex<Option<(i32, Sides)>>>);
 
 /// Как ядро приглушает музыку под голосом (`music_gain` в YaJarvis): доля громкости и потолок.
 const DUCK_RATIO: f32 = 0.22;
@@ -169,7 +175,7 @@ const DUCK_MAX: f32 = 0.18;
 
 impl Default for Volume {
     fn default() -> Self {
-        Volume(Arc::new(AtomicU32::new(NORMAL.to_bits())), Arc::default(), Arc::new(AtomicU32::new(f32::INFINITY.to_bits())), Arc::default())
+        Volume(Arc::new(AtomicU32::new(NORMAL.to_bits())), Arc::default(), Arc::new(AtomicU32::new(f32::INFINITY.to_bits())), Arc::default(), Arc::default())
     }
 }
 
@@ -194,6 +200,14 @@ impl Volume {
     /// Наш `aplay` сейчас играет в общий микшер.
     pub fn on_mixer(&self) -> bool {
         self.3.load(Ordering::Relaxed)
+    }
+    /// Играть и на Станции, и на Bluetooth-колонке. Внутри — поправка задержки Станции в миллисекундах.
+    /// None — играть, как решит ядро.
+    pub fn set_pair(&self, pair: Option<(i32, Sides)>) {
+        *self.4.lock().unwrap() = pair;
+    }
+    fn pair(&self) -> Option<(i32, Sides)> {
+        *self.4.lock().unwrap()
     }
     fn heard(&self) {
         *self.1.lock().unwrap() = Some(Instant::now());
@@ -255,13 +269,17 @@ async fn run(capture: &[String], volume: &Volume, aplay: &[String], core: &Core)
         .spawn()?;
     let mut input = rec.stdout.take().ok_or_else(|| std::io::Error::other("нет выхода arecord"))?;
     let mut buf = vec![0u8; CHUNK];
+    let mut pair = Pair::new(bluealsa_command());
     loop {
         let n = input.read(&mut buf).await?;
         if n == 0 {
             return Err(std::io::Error::other("arecord завершился"));
         }
+        if volume.pair().is_some() {
+            pair.look();
+        }
         // Тишину не играем: вывод без музыки не держим.
-        if audible(&buf[..n]) && !session(&mut input, &mut buf, n, volume, Output::new(aplay, core, volume)).await? {
+        if audible(&buf[..n]) && !session(&mut input, &mut buf, n, volume, Output::new(aplay, core, volume, &mut pair)).await? {
             return Err(std::io::Error::other("arecord завершился"));
         }
     }
@@ -320,6 +338,7 @@ struct Output<'a> {
     /// Bluetooth-выход, который назвало ядро. None — динамик Станции.
     device: Option<String>,
     local: Option<Local>,
+    pair: &'a mut Pair,
 }
 
 /// Системный `aplay`. Общий микшер Яндекса не чистит место убитого плеера: следующий звук виснет, и колонка
@@ -328,15 +347,15 @@ struct Output<'a> {
 ///
 /// `PR_SET_PDEATHSIG` здесь вредит: сигнал приходит дважды, со смертью плагина и ядра следом за ним, а на
 /// втором `aplay` умирает, не отцепившись.
-struct Player(tokio::process::Child);
+pub(crate) struct Player(pub(crate) tokio::process::Child);
 
 impl Player {
-    fn start(command: &mut tokio::process::Command) -> std::io::Result<Self> {
+    pub(crate) fn start(command: &mut tokio::process::Command) -> std::io::Result<Self> {
         command.process_group(0).spawn().map(Self)
     }
 
     /// По SIGINT `aplay` корректно отцепляется от микшера.
-    fn interrupt(&self) {
+    pub(crate) fn interrupt(&self) {
         if let Some(pid) = self.0.id() {
             // SAFETY: обычный системный вызов, память не затрагивается.
             unsafe { libc::kill(pid as i32, libc::SIGINT) };
@@ -357,8 +376,8 @@ struct Local {
 }
 
 impl<'a> Output<'a> {
-    fn new(aplay: &'a [String], core: &'a Core, volume: &'a Volume) -> Self {
-        Self { aplay, core, volume, first: true, active: false, ask_at: Some(Instant::now()), device: None, local: None }
+    fn new(aplay: &'a [String], core: &'a Core, volume: &'a Volume, pair: &'a mut Pair) -> Self {
+        Self { aplay, core, volume, first: true, active: false, ask_at: Some(Instant::now()), device: None, local: None, pair }
     }
 
     /// Спросить ядро, что играть здесь. None — всё, как есть.
@@ -388,8 +407,28 @@ impl<'a> Output<'a> {
     }
 
     async fn play(&mut self, pcm: &[u8]) -> std::io::Result<()> {
+        match self.volume.pair() {
+            Some((trim, sides)) => {
+                if self.active && self.pair.ready() {
+                    self.release().await;
+                }
+                if self.pair.play(self.aplay, pcm, trim, sides) {
+                    self.close().await;
+                    self.volume.3.store(true, Ordering::Relaxed);
+                    return Ok(());
+                }
+            }
+            None => self.pair.finish(),
+        }
         let routed = self.route(pcm).await;
         self.write(routed.as_deref().unwrap_or(pcm)).await
+    }
+
+    /// Ядро успело занять Bluetooth-колонку: просим отпустить. Иначе оно держало бы её ещё 15 секунд.
+    async fn release(&mut self) {
+        let _ = (self.core)("music.pcm", json!({"first": true, "pcm": ""})).await;
+        (self.first, self.active, self.device, self.ask_at) = (true, false, None, Some(Instant::now()));
+        self.pair.wait();
     }
 
     async fn write(&mut self, pcm: &[u8]) -> std::io::Result<()> {
@@ -421,6 +460,8 @@ impl<'a> Output<'a> {
 
     /// Конец звука: ядро и `aplay` доигрывают принятое.
     async fn finish(mut self) {
+        self.pair.finish();
+        self.volume.3.store(false, Ordering::Relaxed);
         let until = Instant::now() + Duration::from_secs(2);
         while self.active && Instant::now() < until {
             let Some(tail) = self.route(&[]).await else { break };

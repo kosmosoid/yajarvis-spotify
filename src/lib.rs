@@ -4,6 +4,7 @@ pub mod library;
 pub mod login;
 pub mod music;
 pub mod net;
+pub mod pair;
 pub mod pick;
 pub mod plugin;
 pub mod proxy;

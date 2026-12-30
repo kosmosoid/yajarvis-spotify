@@ -1479,9 +1479,9 @@ fn settings_json_is_valid_manifest() {
     // `music.pcm`: через него идёт звук, и им же плагин сообщает ядру «играет Spotify».
     assert_eq!(m["permissions"], json!(["music.pcm", "dialog", "network"]));
     assert_eq!(m["provides"], serde_json::json!(["music", "commands", "tools", "events"]));
-    // Вход и ключи — в мастере, который открывает кнопка карточки. Здесь один переключатель, и по умолчанию он выключен.
-    let settings = m["settings"].as_array().unwrap();
-    assert_eq!((settings.len(), &settings[0]["key"], &settings[0]["type"], &settings[0]["default"]), (1, &json!("pause"), &json!("bool"), &json!(false)));
+    // Вход и ключи — в мастере, который открывает кнопка карточки. Здесь только звук, и по умолчанию всё как обычно.
+    let settings: Vec<_> = m["settings"].as_array().unwrap().iter().map(|s| json!([s["key"], s["type"], s["default"]])).collect();
+    assert_eq!(settings, [json!(["pause", "bool", false]), json!(["both", "bool", false]), json!(["both_sides", "select", "Одинаково на обеих"]), json!(["both_delay", "range", 0]), json!(["both_volume", "range", 0])]);
     let actions: Vec<&str> = m["actions"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
     assert_eq!(actions, ["login", "status", "logout"]);
     assert_eq!(m["version"], env!("CARGO_PKG_VERSION"));

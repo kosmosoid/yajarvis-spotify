@@ -238,3 +238,37 @@ async fn failed_call_falls_back_to_the_station_speaker() {
     assert!(std::fs::read_to_string(&rig.starts).unwrap().contains("-D default"));
     h.abort();
 }
+
+/// После загрузки музыка бывает раньше, чем плагин найдёт колонку: ядро уже заняло её. Просим отпустить и больше звук
+/// ядру не даём, иначе обе колонки заикаются.
+#[tokio::test(flavor = "current_thread")]
+async fn core_is_asked_to_release_the_bluetooth_speaker() {
+    let rig = setup("release");
+    let ctl = script(&rig.out.with_file_name("ctl.sh"), "[ $1 = list-pcms ] && sleep 0.3 && echo /org/bluealsa/hci0/dev_00_11_22_33_44_55/a2dpsrc/sink".into());
+    // SAFETY: другие тесты этого файла `bluealsactl` не зовут.
+    unsafe { std::env::set_var("JARVIS_SPOTIFY_BLUEALSA", &ctl) };
+    let calls: Arc<Mutex<Vec<(bool, bool)>>> = Arc::default();
+    let seen = calls.clone();
+    let volume = Volume::default();
+    volume.set_pair(Some((0, spotify_core::pair::Sides::Same)));
+    let task = rig.spawn_with(&volume, core(move |p| {
+        seen.lock().unwrap().push((p["first"] == true, p["pcm"] == ""));
+        Ok(json!({"active": p["pcm"] != "", "paced": true, "pcm": ""}))
+    }));
+    let fifo = rig.fifo.clone();
+    let writer = tokio::task::spawn_blocking(move || {
+        let mut f = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+        for _ in 0..50 {
+            f.write_all(&pcm(&[1000; 3840])).unwrap();
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    });
+    writer.await.unwrap();
+    let calls = calls.lock().unwrap().clone();
+    let released = calls.iter().position(|c| *c == (true, true)).expect("ядро не просили отпустить колонку");
+    assert!(released > 0, "сначала звук шёл ядру");
+    assert_eq!(calls.len(), released + 1, "после этого ядру звука не даём: {calls:?}");
+    let starts = std::fs::read_to_string(&rig.starts).unwrap();
+    assert_eq!((starts.matches("-D default").count(), starts.matches("-D bluealsa").count()), (1, 1), "{starts}");
+    task.abort();
+}

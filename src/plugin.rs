@@ -6,6 +6,7 @@ use crate::library::{self, Api, LIKED_ID};
 use crate::login::{self, Login, OnChange, Player};
 use crate::music::{self, Control, Phrase, Req, View, Want};
 use crate::net::{self, Route};
+use crate::pair::Sides;
 use crate::pick::Kind;
 use crate::proxy::Proxy;
 use crate::relay;
@@ -158,6 +159,10 @@ struct Ctx {
     dir: PathBuf,
     /// Приглушать музыку под голосом, а не ставить на паузу: звук Soloist идёт через плагин.
     duck: bool,
+    /// Играть сразу на Станции и на Bluetooth-колонке; внутри — поправка задержки, мс, и каналы.
+    pair: Option<(i32, Sides)>,
+    /// Громкость Bluetooth-колонки, %. None — не трогаем.
+    loud: Option<i32>,
 }
 
 impl Ctx {
@@ -167,7 +172,12 @@ impl Ctx {
         let (keys, _) = Keys::resolve_full(settings, Path::new(&dir), Path::new(DATA_DIR));
         let soloist = soloist.unwrap_or_else(|| Arc::new(Soloist::new(&dir)));
         let duck = !settings.get("pause").and_then(Value::as_bool).unwrap_or(false);
-        Ctx { keys, soloist, store: Path::new(DATA_DIR).join(keys::TOKEN_FILE), dir: dir.into(), duck }
+        let on = settings.get("both").and_then(Value::as_bool).unwrap_or(false);
+        let number = |key: &str| settings.get(key).and_then(|v| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok())).unwrap_or(0.0);
+        let trim = number("both_delay");
+        let loud = Some(number("both_volume") as i32).filter(|v| *v > 0);
+        let pair = on.then_some((trim.clamp(-500.0, 1000.0) as i32, Sides::parse(settings.get("both_sides").and_then(Value::as_str).unwrap_or_default())));
+        Ctx { keys, soloist, store: Path::new(DATA_DIR).join(keys::TOKEN_FILE), dir: dir.into(), duck, pair, loud }
     }
 
     /// Ответ, если Soloist не может играть: вышел из Spotify или не отвечает.
@@ -1417,6 +1427,9 @@ async fn guide_soloist(state: Arc<Mutex<Shared>>, login: Arc<Login>, root: Strin
             }
             _ => {}
         }
+        if let Some(volume) = &state.lock().unwrap().relay {
+            volume.set_pair(sh.ctx.pair);
+        }
         // Пока Soloist перезапускается, его окружения не видно: это ещё не успех.
         if right && env.is_some() {
             tries = 0;
@@ -1550,6 +1563,24 @@ fn relay_setup(dir: &Path) -> Option<(Vec<String>, Vec<String>)> {
     }
 }
 
+/// Ставит громкость Bluetooth-колонки, когда хозяин сдвинул ползунок. После запуска не трогает: на самой колонке
+/// есть кнопки, и последнее слово могло быть за ними. Колонки нет — дождётся её.
+async fn loudness(state: Arc<Mutex<Shared>>) {
+    let ctl = relay::bluealsa_command();
+    let mut done = state.lock().unwrap().ctx.loud;
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let want = state.lock().unwrap().ctx.loud;
+        if want == done {
+            continue;
+        }
+        match want {
+            Some(v) if !crate::pair::set_volume(&ctl, v).await => tokio::time::sleep(GUIDE_EVERY).await,
+            _ => done = want,
+        }
+    }
+}
+
 /// Звук Soloist из петли ALSA в ядро.
 fn start_relay(dir: &Path, core: HostLink) -> Option<(relay::Volume, tokio::task::JoinHandle<()>)> {
     let (capture, aplay) = relay_setup(dir)?;
@@ -1650,6 +1681,7 @@ impl SpotifyPlugin {
         let watch = core.clone().map(|core| tokio::spawn(watch_soloist(state.clone(), addr, core, login.clone())));
         if let Some(core) = core.clone() {
             tokio::spawn(net::follow(core.clone()));
+            tokio::spawn(loudness(state.clone()));
         }
         let guide = core.clone().map(|core| tokio::spawn(guide_soloist(state.clone(), login.clone(), root.to_string(), core)));
         let p = SpotifyPlugin { state, login, server: Mutex::new(None), core, watch, guide, root: root.to_string() };
