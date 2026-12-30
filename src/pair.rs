@@ -5,7 +5,7 @@
 //! полны, всё лишнее стоит в нашей очереди, а её длину видно точно. Отклонилась от нужной — поправляем.
 //! Часы у обоих выходов одни, самой Станции, так что в пути очереди не расходятся.
 
-use crate::relay::Player;
+use crate::relay::{Player, WRITE_TIMEOUT};
 use std::collections::VecDeque;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -41,6 +41,8 @@ const POLL_IDLE: Duration = Duration::from_secs(10);
 const RELEASE: Duration = Duration::from_millis(300);
 /// Проработал столько — колонка наша: занятую `aplay` бросает сразу.
 const PROVEN: Duration = Duration::from_secs(1);
+/// Bluetooth-колонка начинает не сразу: BlueZ сам ждёт её ответа 6 секунд.
+const BLUETOOTH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Что играет каждая колонка.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -160,7 +162,7 @@ impl Line {
         }
         let want = Arc::new(AtomicUsize::new(want_ms as usize * MS));
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(feed(child, input, rx, want.clone(), buffer as usize * MS + PIPE));
+        tokio::spawn(feed(device.to_string(), child, input, rx, want.clone(), buffer as usize * MS + PIPE));
         Ok(Self { tx, want })
     }
 
@@ -172,8 +174,11 @@ impl Line {
 }
 
 /// `buffered` — сколько звука держат канал и `aplay`: в начале наполняем их тишиной.
-async fn feed(mut child: Player, mut input: tokio::process::ChildStdin, mut rx: mpsc::UnboundedReceiver<Vec<u8>>, want: Arc<AtomicUsize>, buffered: usize) {
+async fn feed(name: String, mut child: Player, mut input: tokio::process::ChildStdin, mut rx: mpsc::UnboundedReceiver<Vec<u8>>, want: Arc<AtomicUsize>, buffered: usize) {
     let mut queue: VecDeque<u8> = vec![0; buffered + want.load(Ordering::Relaxed)].into();
+    let patience = if name == "default" { WRITE_TIMEOUT } else { BLUETOOTH_TIMEOUT };
+    // Когда `aplay` в последний раз взял звук или очередь была пуста.
+    let mut moved = Instant::now();
     let (mut sum, mut count, mut used) = (0, 0, want.load(Ordering::Relaxed));
     loop {
         let next = queue.as_slices().0;
@@ -181,6 +186,9 @@ async fn feed(mut child: Player, mut input: tokio::process::ChildStdin, mut rx: 
             biased;
             pcm = rx.recv() => {
                 let Some(pcm) = pcm else { break };
+                if queue.is_empty() {
+                    moved = Instant::now();
+                }
                 queue.extend(pcm);
                 let now = want.load(Ordering::Relaxed);
                 if now != used {
@@ -198,17 +206,25 @@ async fn feed(mut child: Player, mut input: tokio::process::ChildStdin, mut rx: 
                 }
             }
             written = input.write(next), if !next.is_empty() => match written {
-                Ok(n) if n > 0 => drop(queue.drain(..n)),
+                Ok(n) if n > 0 => {
+                    queue.drain(..n);
+                    moved = Instant::now();
+                }
                 _ => return,
             },
+            _ = tokio::time::sleep_until((moved + patience).into()), if !next.is_empty() => {
+                eprintln!("spotify-плагин: {name}: ALSA не принимает звук, открываю заново");
+                drop(rx);
+                child.stop().await;
+                return;
+            }
         }
     }
     // Конец звука: доигрываем очередь и ждём, пока `aplay` выйдет сам.
     let _ = tokio::time::timeout(Duration::from_secs(3), input.write_all(queue.make_contiguous())).await;
     drop(input);
     if tokio::time::timeout(Duration::from_secs(1), child.0.wait()).await.is_err() {
-        child.interrupt();
-        let _ = tokio::time::timeout(Duration::from_secs(1), child.0.wait()).await;
+        child.stop().await;
     }
 }
 
@@ -255,13 +271,15 @@ pub struct Pair {
     bluetooth: Option<(String, Line, Instant)>,
     /// Раньше этого колонку не открываем.
     retry: Option<Instant>,
+    /// То же для динамика Станции.
+    station_retry: Option<Instant>,
     /// Прошлая попытка сорвалась: пока новая не проверена, Станция играет оба канала.
     doubt: bool,
 }
 
 impl Pair {
     pub fn new(ctl: Vec<String>) -> Self {
-        Self { ctl, found: Arc::default(), polled: None, station: None, bluetooth: None, retry: None, doubt: false }
+        Self { ctl, found: Arc::default(), polled: None, station: None, bluetooth: None, retry: None, station_retry: None, doubt: false }
     }
 
     /// Ищет колонку, пока музыки нет: к первому звуку она уже известна.
@@ -287,7 +305,8 @@ impl Pair {
         self.polled = Some(Instant::now());
         let (ctl, found) = (self.ctl.clone(), self.found.clone());
         tokio::spawn(async move {
-            let list = ask(&ctl, &["list-pcms"]).await.unwrap_or_default();
+            // Не ответил — это ещё не пропажа колонки: верим прошлому ответу.
+            let Some(list) = ask(&ctl, &["list-pcms"]).await else { return };
             let path = list.lines().find(|l| device(l).is_some());
             let measured = match path {
                 Some(path) => ask(&ctl, &["info", path.trim()]).await.as_deref().and_then(delay),
@@ -339,19 +358,25 @@ impl Pair {
         }
         // Колонка молчит — её канал не должен пропасть.
         let ours = if joined && !self.doubt { ours } else { pcm.to_vec() };
-        if self.station.is_none() {
+        if self.station.is_none() && self.station_retry.is_none_or(|at| at <= Instant::now()) {
             self.station = Line::open(aplay, "default", STATION_BUFFER, here).ok();
+            self.station_retry = Some(Instant::now() + RETRY);
         }
-        if !self.station.as_ref().is_some_and(|line| line.play(ours, here)) {
-            // Откроем заново со следующей порцией.
-            self.station = None;
+        if self.station.as_ref().is_some_and(|line| !line.play(ours, here)) {
+            eprintln!("spotify-плагин: динамик Станции не принял звук, скоро попробую снова");
+            (self.station, self.station_retry) = (None, Some(Instant::now() + RETRY));
         }
         true
     }
 
+    /// Наш `aplay` подключён к микшеру Станции.
+    pub fn on_mixer(&self) -> bool {
+        self.station.is_some()
+    }
+
     /// Музыка смолкла: выходы доиграют и закроются сами.
     pub fn finish(&mut self) {
-        (self.station, self.bluetooth) = (None, None);
+        (self.station, self.bluetooth, self.station_retry) = (None, None, None);
     }
 }
 

@@ -258,13 +258,21 @@ async fn core_is_asked_to_release_the_bluetooth_speaker() {
     let fifo = rig.fifo.clone();
     let writer = tokio::task::spawn_blocking(move || {
         let mut f = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
-        for _ in 0..50 {
+        for _ in 0..75 {
             f.write_all(&pcm(&[1000; 3840])).unwrap();
             std::thread::sleep(Duration::from_millis(40));
         }
     });
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    let before = calls.lock().unwrap().clone();
+    assert!(volume.on_mixer(), "играет наш aplay");
+    // Режим выключили посреди песни, дальше играет ядро.
+    volume.set_pair(None);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(calls.lock().unwrap().len() > before.len(), "звук снова у ядра");
+    assert!(!volume.on_mixer(), "к микшеру подключено уже не наше");
     writer.await.unwrap();
-    let calls = calls.lock().unwrap().clone();
+    let calls = before;
     let released = calls.iter().position(|c| *c == (true, true)).expect("ядро не просили отпустить колонку");
     assert!(released > 0, "сначала звук шёл ядру");
     assert_eq!(calls.len(), released + 1, "после этого ядру звука не даём: {calls:?}");

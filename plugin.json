@@ -39,6 +39,7 @@
     },
     {
       "key": "both_sides",
+      "visible_if": "both",
       "label": "Что играет каждая колонка",
       "type": "select",
       "options": [
@@ -51,6 +52,7 @@
     },
     {
       "key": "both_delay",
+      "visible_if": "both",
       "label": "Поправка задержки Станции, мс",
       "type": "range",
       "min": -500,
@@ -61,6 +63,7 @@
     },
     {
       "key": "both_volume",
+      "visible_if": "both",
       "label": "Громкость Bluetooth-колонки, %",
       "type": "range",
       "min": 0,

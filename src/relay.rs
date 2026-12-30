@@ -30,7 +30,7 @@ pub const NORMAL: f32 = 0.95;
 const CHUNK: usize = 7680;
 /// Один сэмпл обоих каналов: порции для ядра кратны ему.
 const FRAME: usize = 4;
-const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Ядро ответило «играй сам»: снова спрашиваем через столько. За это время могли подключить колонку.
 const ASK_AGAIN: Duration = Duration::from_millis(350);
 /// Конфиг ALSA, которым Soloist направлен в loopback (см. README: звук вместе с голосом).
@@ -361,6 +361,14 @@ impl Player {
             unsafe { libc::kill(pid as i32, libc::SIGINT) };
         }
     }
+
+    /// Останавливает: сначала по-хорошему, а зависший — силой.
+    pub(crate) async fn stop(&mut self) {
+        self.interrupt();
+        if tokio::time::timeout(Duration::from_secs(1), self.0.wait()).await.is_err() {
+            let _ = self.0.kill().await;
+        }
+    }
 }
 
 impl Drop for Player {
@@ -414,11 +422,15 @@ impl<'a> Output<'a> {
                 }
                 if self.pair.play(self.aplay, pcm, trim, sides) {
                     self.close().await;
-                    self.volume.3.store(true, Ordering::Relaxed);
+                    self.volume.3.store(self.pair.on_mixer(), Ordering::Relaxed);
                     return Ok(());
                 }
             }
             None => self.pair.finish(),
+        }
+        // Обе колонки больше не наши: дальше отметку ставит только свой `aplay`.
+        if self.local.is_none() {
+            self.volume.3.store(false, Ordering::Relaxed);
         }
         let routed = self.route(pcm).await;
         self.write(routed.as_deref().unwrap_or(pcm)).await
@@ -477,10 +489,7 @@ impl<'a> Output<'a> {
         // Конец входа: aplay доигрывает принятое и выходит сам.
         drop(input);
         if tokio::time::timeout(Duration::from_secs(1), child.0.wait()).await.is_err() {
-            child.interrupt();
-            if tokio::time::timeout(Duration::from_secs(1), child.0.wait()).await.is_err() {
-                let _ = child.0.kill().await;
-            }
+            child.stop().await;
         }
         self.volume.3.store(false, Ordering::Relaxed);
     }
