@@ -35,6 +35,8 @@ pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 const ASK_AGAIN: Duration = Duration::from_millis(350);
 /// Конфиг ALSA, которым Soloist направлен в loopback (см. README: звук вместе с голосом).
 pub const SOLOIST_CONF: &str = "jarvis-alsa.conf";
+/// Музыка идёт, а звука нет: столько не повторяем об этом в журнале.
+const TELL_AGAIN: Duration = Duration::from_secs(60);
 /// Звук был не позже этого — Soloist действительно играет через плагин.
 const LIVE: Duration = Duration::from_secs(3);
 
@@ -85,6 +87,12 @@ fn has_loop(root: &str) -> bool {
     module || Path::new(&format!("{root}/proc/asound/Loopback")).exists()
 }
 
+/// Станция Мини 1: рабочего `aplay` в прошивке нет, и ядро играет своим `mini1-pcm`. По этому же файлу её узнаёт
+/// и само ядро. Звук из петли там играть нечем.
+fn is_mini1(root: &str) -> bool {
+    Path::new(&format!("{root}/data/opt/jarvisd/mini1-pcm")).is_file()
+}
+
 /// Пока Алиса думает и говорит, мост Soloist велит плееру закрыть звук и сам его приглушает. С петлёй динамик
 /// общий: уступать нечего, а музыку уже приглушает ядро. Иначе она вставала, а плагин закрывал и открывал
 /// динамик под голосом Алисы.
@@ -111,12 +119,13 @@ fn split_block(script: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// Приводит файлы Soloist к настройке: приглушать музыку или ставить на паузу. Отвечает, должен ли он теперь играть в петлю;
-/// `None` — решать не нам: петлю настроили руками, в прошивке её нет или `start.sh` незнакомый.
+/// `None` — решать не нам: петлю настроили руками, в прошивке её нет или `start.sh` незнакомый. На Мини 1 приглушать
+/// нечем, там всегда пауза.
 pub fn arrange(dir: &Path, root: &str, duck: bool) -> Option<bool> {
     let (conf, start) = (dir.join(SOLOIST_CONF), dir.join("start.sh"));
     let script = std::fs::read_to_string(&start).ok()?;
     let made = std::fs::read_to_string(&conf).ok();
-    if !duck {
+    if !duck || is_mini1(root) {
         match made {
             None => {}
             Some(text) if text.starts_with(OURS) => std::fs::remove_file(&conf).ok()?,
@@ -209,6 +218,10 @@ impl Volume {
     fn pair(&self) -> Option<(i32, Sides)> {
         *self.4.lock().unwrap()
     }
+    /// Из петли шла музыка в этот миг или позже.
+    fn heard_since(&self, at: Instant) -> bool {
+        self.1.lock().unwrap().is_some_and(|heard| heard >= at)
+    }
     fn heard(&self) {
         *self.1.lock().unwrap() = Some(Instant::now());
     }
@@ -241,18 +254,34 @@ pub fn audible(buf: &[u8]) -> bool {
     buf.iter().any(|&b| b != 0)
 }
 
+/// Что уже написано в журнал о неисправном звуке.
+#[derive(Default)]
+struct Told(String, Option<Instant>);
+
+impl Told {
+    /// Писать ли снова. Петлю поднимает `start.sh`, иногда минутой позже плагина: пока музыки нет, об одной и той же
+    /// ошибке пишем один раз. А если музыка шла и до динамика не дошла, повторяем: журнал откроют, когда заметят тишину.
+    fn news(&mut self, error: &str, music: bool, now: Instant) -> bool {
+        let old = self.1.is_none_or(|at| now - at >= TELL_AGAIN);
+        if self.0 == error && !(music && old) {
+            return false;
+        }
+        *self = Told(error.to_string(), Some(now));
+        true
+    }
+}
+
 /// Бесконечный цикл: держит `arecord` на loopback, при звуке открывает вывод, после тишины
 /// отпускает его. Упавший `arecord` перезапускается.
 pub fn spawn(capture: Vec<String>, volume: Volume, aplay: Vec<String>, core: Core) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        // Петлю поднимает `start.sh`, иногда минутой позже: об одной и той же ошибке пишем один раз.
-        let mut told = String::new();
+        let mut told = Told::default();
         loop {
+            let began = Instant::now();
             if let Err(e) = run(&capture, &volume, &aplay, &core).await
-                && told != e.to_string()
+                && told.news(&e.to_string(), volume.heard_since(began), Instant::now())
             {
-                told = e.to_string();
-                eprintln!("spotify-плагин: звук Spotify: {told}");
+                eprintln!("spotify-плагин: звук Spotify: {e}");
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -501,6 +530,17 @@ mod tests {
 
     fn pcm(samples: &[i16]) -> Vec<u8> {
         samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn broken_sound_is_told_once_until_music_is_lost_again() {
+        let (mut told, t) = (Told::default(), Instant::now());
+        let at = |s: u64| t + Duration::from_secs(s);
+        assert!(told.news("нет петли", false, at(0)));
+        assert!(!told.news("нет петли", false, at(500)), "музыки нет, петля ещё не поднялась");
+        assert!(told.news("нет aplay", true, at(501)));
+        assert!(!told.news("нет aplay", true, at(530)));
+        assert!(told.news("нет aplay", true, at(561)), "музыку включили снова, и снова тишина");
     }
 
     #[test]

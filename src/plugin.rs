@@ -1387,7 +1387,7 @@ async fn watch_soloist(state: Arc<Mutex<Shared>>, addr: String, core: HostLink, 
 
 /// Держит Soloist запущенным так, как просят настройки: через VPN, если он включён для Spotify, и со звуком
 /// через плагин, если музыку просили приглушать. То и другое плеер узнаёт только при запуске, поэтому
-/// его приходится перезапускать: один раз и когда музыка не играет. Если ничего не включали, не трогает.
+/// его приходится перезапускать: один раз и когда музыки не слышно. Если ничего не включали, не трогает.
 async fn guide_soloist(state: Arc<Mutex<Shared>>, login: Arc<Login>, root: String, core: HostLink) {
     let file = PathBuf::from(DATA_DIR).join(PROXY_FILE);
     let proc = PathBuf::from(format!("{root}/proc"));
@@ -1397,7 +1397,8 @@ async fn guide_soloist(state: Arc<Mutex<Shared>>, login: Arc<Login>, root: Strin
     let mut tries = 0;
     loop {
         let sh = state.lock().unwrap().clone();
-        let vpn = matches!(*road.borrow_and_update(), Some(Route::Vpn { .. }));
+        let way = road.borrow_and_update().clone();
+        let vpn = matches!(way, Some(Route::Vpn { .. }));
         let env = login.soloist_env(&proc);
         let uses = |url: &str| env.as_ref().is_some_and(|e| relay::has_var(e, &format!("ALL_PROXY={url}")));
         // VPN могли выключить, пока плагин обновляли, а Soloist ещё ходит через прокси.
@@ -1409,8 +1410,14 @@ async fn guide_soloist(state: Arc<Mutex<Shared>>, login: Arc<Login>, root: Strin
             login.soloist_via(vpn.then(|| r.url.clone()));
             right = !vpn || uses(&r.url);
         }
-        if let Some(env) = &env {
-            right &= relay::arrange(&sh.ctx.dir, &root, sh.ctx.duck).is_none_or(|on| relay::fits(env, on));
+        // Soloist ещё играет в петлю, а забирать звук оттуда уже некому: музыки не слышно, ждать её конца незачем.
+        let mut unheard = false;
+        if let Some(env) = &env
+            && let Some(on) = relay::arrange(&sh.ctx.dir, &root, sh.ctx.duck)
+        {
+            let fits = relay::fits(env, on);
+            unheard = !on && !fits;
+            right &= fits;
         }
         match (sound.is_some(), relay_setup(&sh.ctx.dir).is_some()) {
             (false, true) => {
@@ -1430,10 +1437,11 @@ async fn guide_soloist(state: Arc<Mutex<Shared>>, login: Arc<Login>, root: Strin
         if let Some(volume) = &state.lock().unwrap().relay {
             volume.set_pair(sh.ctx.pair);
         }
-        // Пока Soloist перезапускается, его окружения не видно: это ещё не успех.
+        // Пока Soloist перезапускается, его окружения не видно: это ещё не успех. А пока ядро не сказало, какой
+        // дорогой идти, не перезапускаем: он ушёл бы мимо VPN.
         if right && env.is_some() {
             tries = 0;
-        } else if !right && env.is_some() && tries < GUIDE_TRIES && sh.quiet_now().await {
+        } else if !right && way.is_some() && env.is_some() && tries < GUIDE_TRIES && (unheard || sh.quiet_now().await) {
             tries += 1;
             login.restart_soloist();
         }

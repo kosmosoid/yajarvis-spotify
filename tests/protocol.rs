@@ -360,6 +360,12 @@ mod harness {
         pub fn has_loop(&self) {
             std::fs::create_dir_all(self.root.join("sys/proc/asound/Loopback")).unwrap();
         }
+        /// Станция Мини 1: рабочего `aplay` нет, и ядро играет своим `mini1-pcm`.
+        pub fn is_mini1(&self) {
+            let dir = self.root.join("sys/data/opt/jarvisd");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("mini1-pcm"), "").unwrap();
+        }
         /// Soloist перезапускают.
         pub fn hang_up(&self) {
             self.events.send(None).unwrap();
@@ -2055,6 +2061,49 @@ async fn music_is_ducked_unless_pause_is_chosen() {
     assert_eq!((p.starts().len(), p.plays_into().as_str()), (2, ""));
     assert!(!p.solo.join("jarvis-alsa.conf").exists());
     assert_eq!(std::fs::read_to_string(p.solo.join("start.sh")).unwrap(), before, "start.sh прежний");
+    p.finish().await;
+}
+
+/// Станция Мини 1, жалоба 30.12: 0.3.7 и 0.3.8 пустили звук через петлю, а играть его там нечем, и вместо музыки
+/// тишина. Там Soloist играет сам, как раньше, а сделанное прошлой версией плагин убирает.
+#[tokio::test(flavor = "current_thread")]
+async fn mini1_plays_without_the_loop() {
+    let mut p = harness::start("mini1", None).await;
+    p.boot_soloist("export APULSE_DIAG=0");
+    p.has_loop();
+    let before = std::fs::read_to_string(p.solo.join("start.sh")).unwrap();
+    p.now("{}", "paused", 1000);
+    p.listen(5000).await;
+    assert_eq!((p.starts().len(), p.plays_into().as_str()), (1, "jarvis_spotify"), "так было в 0.3.8");
+    // Обновили плагин, пока музыка «играла» в тишине: ждать паузы незачем.
+    p.playing();
+    p.is_mini1();
+    p.listen(5000).await;
+    assert_eq!((p.starts().len(), p.plays_into().as_str()), (2, ""));
+    assert!(!p.solo.join("jarvis-alsa.conf").exists());
+    assert_eq!(std::fs::read_to_string(p.solo.join("start.sh")).unwrap(), before);
+    p.listen(4000).await;
+    assert_eq!(p.starts().len(), 2);
+    p.finish().await;
+}
+
+/// Обновили плагин на Мини 1, а VPN для Spotify включён. Пока ядро не сказало, какой дорогой идти, Soloist не трогаем:
+/// иначе он запускался мимо VPN.
+#[tokio::test(flavor = "current_thread")]
+async fn soloist_is_not_restarted_before_the_road_is_known() {
+    let mut p = harness::start("mini1vpn", None).await;
+    p.boot_soloist("");
+    p.is_mini1();
+    std::fs::write(p.root.join("sys/proc/4000/environ"), "PATH=/bin\0APULSE_PLAYBACK_DEVICE=jarvis_spotify\0").unwrap();
+    p.playing();
+    ms(5000).await;
+    assert!(p.starts().is_empty(), "ядро ещё молчит: {:?}", p.starts());
+    p.route = vpn::Vpn::start("127.0.0.1:9".into()).await.route();
+    p.listen(6000).await;
+    let starts = p.starts();
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    assert!(starts[0].starts_with("socks5h://soloist:"), "{starts:?}");
+    assert_eq!(p.plays_into(), "");
     p.finish().await;
 }
 
